@@ -39,6 +39,8 @@ Humaniser/
 - **Similarity → Online sources:** takes short sampled phrases from your draft, searches for them online, and highlights runs of eight or more matching words. For each matched source, it gives a citation in **APA 7, MLA 9, Chicago or Harvard** for you to copy. Nothing is sent until you tick the consent box. By default it searches **English Wikipedia** (no key needed). To search the whole web, set a free [Brave Search API](https://brave.com/search/api/) key before starting: `export BRAVE_SEARCH_API_KEY=...` (on Windows, `set BRAVE_SEARCH_API_KEY=...`).
 - **Similarity → Compare pasted source:** checks the draft only against text you paste in.
 - **History:** your last five rewrites are kept in this browser, along with the current draft, so a refresh or accidental close won't lose them. Clear them from the History dialog.
+- **Chat text check:** before scanning, rewriting or checking similarity, Humaniser looks for things that often come along when you copy a whole chat message: the original prompt ("write me a 2k word essay…"), AI planning notes ("I'm weighing whether to…") and reply framing ("Here's your essay…", "Want me to…"). If it finds any, it shows them and lets you remove them, keep everything, or cancel. Nothing is removed without asking.
+- **Stop and refresh:** a running job can be stopped from the progress bar. Refreshing the page while a job runs reconnects to it.
 
 The online check only finds exact wording in the phrases it samples. It doesn't search student-paper databases (unlike Turnitin), and it can't spot paraphrased copying. A match doesn't prove plagiarism, and no match doesn't prove your text is original. Check each source before citing it.
 

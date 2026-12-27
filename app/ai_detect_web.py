@@ -19,6 +19,7 @@ import urllib.request
 import webbrowser
 
 import ai_detect_core as core
+import artifacts
 import similarity
 import writer
 from fidelity import literal_checks
@@ -318,6 +319,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/api/jobs/') and self.path.endswith('/cancel'):
             stopped = self.server.jobs.cancel(cancel_path)
             self.reply(202 if stopped else 404, {'stopping': True} if stopped else {'error': 'Nothing is running to stop.'})
+            return
+        if self.path == '/api/inspect':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= BODY_LIMIT or self.headers.get_content_type() != 'application/json':
+                    raise ValueError('Request exceeds the local size limit or is not JSON.')
+                data = json.loads(self.rfile.read(length))
+                text = data.get('text') if isinstance(data, dict) else None
+                if not isinstance(text, str):
+                    raise ValueError('Expected text.')
+            except ValueError as error:
+                self.reply(400, {'error': str(error)})
+                return
+            found = artifacts.find(text)
+            self.reply(200, {'artifacts': [{'text': item['text'], 'reason': item['reason']} for item in found],
+                             'cleaned': artifacts.clean(text, found) if found else text})
             return
         if self.path != '/api/jobs':
             self.reply(404, {'error': 'Not found.'})
