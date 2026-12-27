@@ -15,8 +15,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -B -m unittest discover -s tests -v
-      - run: python -B ai_detect_web.py --help
-      - run: python -B bootstrap.py --help
+        working-directory: app
+      - run: python -B app/ai_detect_web.py --help
+      - run: python -B app/bootstrap.py --help
       - if: runner.os == 'Windows'
         shell: cmd
         run: call "Start Humaniser.cmd" --help

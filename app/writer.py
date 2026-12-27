@@ -26,13 +26,19 @@ Prefer the concrete word over the abstract one. It is fine to sound uneven.
 Every fact, number, unit, date, name and quotation must survive unchanged.'''
 
 
-def payload(text, style, keep_alive):
+def payload(text, style, keep_alive, target_words=None):
     _, guidance = STYLES[style]
     instruction = INSTRUCTION
     if guidance:
         instruction = ('Rewrite the text below using the requested writing style. '
                        'Preserve facts, numbers, units, dates, names, quotes, citations and meaningful qualifiers. '
                        'Return only the rewritten text.\n\n' + guidance)
+    instruction += ('\n\nUse British English spelling and vocabulary (e.g. colour, centre, organise). '
+                    'Do not change the spelling of proper names, source titles, or direct quotations.')
+    if target_words is not None:
+        instruction += (f'\n\nAim for about {target_words} words in the rewrite. '
+                        'Compress repetitive wording or explain existing points more fully. '
+                        'Do not invent facts, citations, or examples to reach the length.')
     return {'model': MODEL, 'raw': True, 'stream': True, 'keep_alive': keep_alive,
             'prompt': instruction + '\n\n' + text.strip() + '\n\n### Rewritten:\n\n',
             'options': {'num_ctx': 2048, 'num_batch': 128, 'num_predict': 1200, 'temperature': 1,
@@ -58,9 +64,9 @@ def read_stream(events):
     raise RuntimeError('Ollama stream ended before completion.')
 
 
-def rewrite_chunk(text, style, keep_alive=0):
+def rewrite_chunk(text, style, keep_alive=0, target_words=None):
     request = urllib.request.Request(BASE + '/api/generate',
-                                     json.dumps(payload(text, style, keep_alive)).encode('utf-8'),
+                                     json.dumps(payload(text, style, keep_alive, target_words)).encode('utf-8'),
                                      {'Content-Type': 'application/json'})
     try:
         with OPENER.open(request, timeout=240) as response:
@@ -71,13 +77,31 @@ def rewrite_chunk(text, style, keep_alive=0):
         raise
 
 
-def rewrite(text, style, progress):
+def allocate_words(sections, target_words):
+    if target_words is None:
+        return [None] * len(sections)
+    weights = [len(section.split()) for section in sections]
+    if target_words < len(weights):
+        raise ValueError('This target is smaller than the number of sections. Rewrite a shorter draft.')
+    remaining, total = target_words, sum(weights)
+    result = []
+    for idx, weight in enumerate(weights):
+        budget = min(remaining - (len(weights) - idx - 1), max(1, round(weight * remaining / total)))
+        result.append(budget)
+        remaining -= budget
+        total -= weight
+    if max(result, default=0) > 650:
+        raise ValueError('The target is too large for one low-memory section. Try a smaller target or split the draft manually.')
+    return result
+
+
+def rewrite(text, style, progress, target_words=None):
     sections = list(pack((part for paragraph in re.split(r'\n[ \t]*\n+', text.strip())
                           for part in bounded_parts(paragraph)), '\n\n'))
     rewrites, warnings = [], []
-    for i, section in enumerate(sections, 1):
+    for i, (section, budget) in enumerate(zip(sections, allocate_words(sections, target_words), strict=True), 1):
         progress(f'Rewriting section {i}/{len(sections)} · {STYLES[style][0]}')
-        candidate = rewrite_chunk(section, style, 0 if i == len(sections) else '2m')
+        candidate = rewrite_chunk(section, style, 0 if i == len(sections) else '2m', budget)
         rewrites.append(candidate)
         warnings.extend(f'Section {i}: {item}' for item in literal_checks(section, candidate))
     return '\n\n'.join(rewrites), warnings

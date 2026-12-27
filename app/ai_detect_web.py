@@ -1,6 +1,7 @@
 """Humaniser's local web server."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -22,6 +23,7 @@ import writer
 from fidelity import literal_checks
 
 ROOT = Path(__file__).resolve().parent
+OUTPUTS = ROOT.parent / 'outputs' if ROOT.name == 'app' else ROOT / 'outputs'
 PORT_LIMIT = 65535
 WORD_LIMIT = 3500
 BODY_LIMIT = 250_000
@@ -33,6 +35,17 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CHILDREN = set()
 CHILD_LOCK = threading.Lock()
 STOPPING = threading.Event()
+
+
+def save_output(text, enabled):
+    if not enabled:
+        return None
+    OUTPUTS.mkdir(exist_ok=True)
+    name = f'rewrite-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.txt'
+    path = OUTPUTS / name
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(text.rstrip() + '\n')
+    return name
 
 
 def terminate_child(child):
@@ -144,13 +157,13 @@ class Jobs:
         self.lock = threading.Lock()
         self.job = None
 
-    def start(self, action, text, style, target, reference):
+    def start(self, action, text, style, target, reference, autosave, target_words):
         with self.lock:
             if self.job and self.job['state'] == 'running':
                 return None
             uid = secrets.token_urlsafe(18)
             self.job = {'id': uid, 'state': 'running', 'message': 'Starting local models…'}
-        threading.Thread(target=self.run, args=(action, text, style, target, reference), daemon=True).start()
+        threading.Thread(target=self.run, args=(action, text, style, target, reference, autosave, target_words), daemon=True).start()
         return uid
 
     def lookup(self, uid):
@@ -161,7 +174,7 @@ class Jobs:
         with self.lock:
             self.job.update(details)
 
-    def run(self, action, text, style, target, reference):
+    def run(self, action, text, style, target, reference, autosave, target_words):
         def update(message):
             self.update(message=message)
         try:
@@ -171,16 +184,24 @@ class Jobs:
             elif action == 'rewrite':
                 update('Rewriting locally in low-memory mode…')
                 with ollama_session():
-                    output, warnings = writer.rewrite(text, style, update)
-                result = {'text': output, 'warnings': warnings}
+                    output, warnings = writer.rewrite(text, style, update, target_words)
+                result = {'text': output, 'warnings': warnings, 'target_words': target_words}
             elif action == 'similarity':
                 update('Comparing with your supplied reference…')
                 result = {'similarity': similarity.compare(text, reference)}
+            elif action == 'web':
+                update(f'Searching {similarity.provider_name()} for sampled phrases…')
+                result = {'web': similarity.web_compare(text)}
             else:
                 update('Scanning the original before rewriting…')
                 result = core.iterate(text, scan_local,
                                       lambda scan, n: revise_flagged(scan, n, update, style, TARGETS[target]),
                                       update, TARGETS[target])
+            if autosave and (action == 'rewrite' or any(r['accepted'] for r in result.get('rounds', []))):
+                try:
+                    result['saved'] = save_output(result['text'], True)
+                except OSError as exc:
+                    result.setdefault('warnings', []).append(f'Could not save to outputs/: {exc}')
             self.update(state='done', message='Complete', result=result)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.update(state='error', message=str(error)[:900])
@@ -231,6 +252,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == '/api/info':
             from detect import MODELS
             self.reply(200, {'writer': writer.MODEL, 'styles': {key: data[0] for key, data in writer.STYLES.items()},
+                             'search_provider': similarity.provider_name(),
                              'detectors_ready': all((folder / 'model.safetensors').is_file() for _, folder in MODELS.values())})
         elif self.path.startswith('/api/jobs/'):
             job = self.server.jobs.lookup(self.path.removeprefix('/api/jobs/'))
@@ -256,8 +278,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise ValueError('Expected a JSON object.')
             action, text = data.get('action'), data.get('text')
-            if action not in ('scan', 'rewrite', 'iterate', 'similarity') or not isinstance(text, str) or not text.strip():
+            if action not in ('scan', 'rewrite', 'iterate', 'similarity', 'web') or not isinstance(text, str) or not text.strip():
                 raise ValueError('Paste some text and choose an action.')
+            if action == 'web' and data.get('online_consent') is not True:
+                raise ValueError('Online consent is required to send sample phrases to the search provider.')
             style, target, reference = data.get('style', 'natural'), data.get('target', 'all'), data.get('reference', '')
             if not isinstance(style, str) or style not in writer.STYLES or not isinstance(target, str) or target not in TARGETS:
                 raise ValueError('Choose a valid writing style and review scope.')
@@ -265,10 +289,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Provide a reference of up to 25,000 words.')
             if len(text.split()) > WORD_LIMIT:
                 raise ValueError(f'Please keep each run under {WORD_LIMIT:,} words.')
+            target_words = data.get('target_words')
+            if target_words is not None and (action != 'rewrite' or type(target_words) is not int or not 15 <= target_words <= WORD_LIMIT):
+                raise ValueError('Target words must be a whole number from 15 to 3,500. Leave it blank for Auto.')
         except (ValueError, OSError) as error:
             self.reply(400, {'error': str(error)})
             return
-        uid = self.server.jobs.start(action, text, style, target, reference)
+        uid = self.server.jobs.start(action, text, style, target, reference, data.get('autosave') is True, target_words)
         self.reply(202 if uid else 409, {'id': uid} if uid else {'error': 'A local job is already running.'})
 
 

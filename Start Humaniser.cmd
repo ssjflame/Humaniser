@@ -5,7 +5,7 @@ where py >nul 2>nul
 if not errorlevel 1 (
   py -3.12 -c "import sys" >nul 2>nul
   if not errorlevel 1 (
-    py -3.12 -B bootstrap.py %*
+    py -3.12 -B app\bootstrap.py %*
     if errorlevel 1 pause
     exit /b
   )
@@ -16,7 +16,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-python -B bootstrap.py %*
+python -B app\bootstrap.py %*
 if errorlevel 1 (
   pause
   exit /b 1
