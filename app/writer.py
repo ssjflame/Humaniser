@@ -25,14 +25,20 @@ def check_cancel():
 
 
 def cancel_active():
-    """Stop now: flag the job and cut any open Ollama socket (Ollama then stops generating)."""
+    """Stop now: flag the job and close any open Ollama socket (Ollama then stops generating)."""
     CANCEL.set()
     with _ACTIVE_LOCK:
         sockets = list(_ACTIVE)
     for sock in sockets:
         try:
-            sock.shutdown(socket.SHUT_RDWR)
+            sock.shutdown(socket.SHUT_RDWR)  # wakes a blocked read on macOS/Linux
         except OSError:
+            pass
+        try:
+            # Windows only aborts a blocked read when the handle itself is closed. detach() leaves
+            # the socket object holding -1, so the reader fails cleanly instead of reusing the fd.
+            socket.socket(fileno=sock.detach()).close()
+        except (OSError, ValueError):
             pass
 
 
@@ -92,6 +98,26 @@ def read_stream(events):
 
 
 def rewrite_chunk(text, style, keep_alive=0, target_words=None):
+    """Run one generation in a helper thread so Stop returns at once on every OS."""
+    check_cancel()
+    box, finished = {}, threading.Event()
+    def work():
+        try:
+            box['value'] = _generate(text, style, keep_alive, target_words)
+        except BaseException as error:  # handed back to the job thread below
+            box['error'] = error
+        finally:
+            finished.set()
+    threading.Thread(target=work, daemon=True).start()
+    while not finished.wait(.2):
+        if CANCEL.is_set():
+            raise Cancelled()
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+def _generate(text, style, keep_alive, target_words):
     check_cancel()
     address = urlsplit(BASE)
     # No time limit: under memory pressure the first token can take minutes to arrive.
