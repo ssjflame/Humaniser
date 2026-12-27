@@ -69,7 +69,8 @@ def rewrite_chunk(text, style, keep_alive=0, target_words=None):
                                      json.dumps(payload(text, style, keep_alive, target_words)).encode('utf-8'),
                                      {'Content-Type': 'application/json'})
     try:
-        with OPENER.open(request, timeout=240) as response:
+        # No time limit: under memory pressure the first token can take minutes to arrive.
+        with OPENER.open(request) as response:
             return read_stream(response)
     except HTTPError as error:
         if error.code == 404:

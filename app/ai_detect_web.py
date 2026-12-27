@@ -100,7 +100,8 @@ def checked_process(command, text, timeout, env=None):
 
 
 def scan_local(text):
-    stdout, _ = checked_process([sys.executable, '-B', str(ROOT / 'ai_detect_core.py')], text, 180)
+    # No time limit: long drafts on a busy machine can legitimately take many minutes.
+    stdout, _ = checked_process([sys.executable, '-B', str(ROOT / 'ai_detect_core.py')], text, None)
     return json.loads(stdout)
 
 
@@ -269,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                              'detectors_ready': all((folder / 'model.safetensors').is_file() for _, folder in MODELS.values())})
         elif self.path.startswith('/api/jobs/'):
             job = self.server.jobs.lookup(self.path.removeprefix('/api/jobs/'))
-            self.reply(200 if job else 404, job or {'error': 'That local job is no longer available.'})
+            self.reply(200 if job else 404, job or {'error': 'The Humaniser server restarted, so that job was lost. Your draft is safe; run it again.', 'lost': True})
         else:
             self.reply(404, {'error': 'Not found.'})
 
