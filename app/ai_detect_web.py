@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -156,6 +157,15 @@ class Jobs:
     def __init__(self):
         self.lock = threading.Lock()
         self.job = None
+        self.last_scan = None  # (sha256 of exact text, scan result)
+
+    def remember_scan(self, text, scan):
+        self.last_scan = (hashlib.sha256(text.encode('utf-8')).hexdigest(), scan)
+
+    def cached_scan(self, text):
+        if self.last_scan and self.last_scan[0] == hashlib.sha256(text.encode('utf-8')).hexdigest():
+            return self.last_scan[1]
+        return None
 
     def start(self, action, text, style, target, reference, autosave, target_words):
         with self.lock:
@@ -181,6 +191,7 @@ class Jobs:
             if action == 'scan':
                 update('Scoring passages with Desklib and tropa-mini…')
                 result = {'scan': scan_local(text)}
+                self.remember_scan(text, result['scan'])
             elif action == 'rewrite':
                 update('Rewriting locally in low-memory mode…')
                 with ollama_session():
@@ -193,10 +204,12 @@ class Jobs:
                 update(f'Searching {similarity.provider_name()} for sampled phrases…')
                 result = {'web': similarity.web_compare(text)}
             else:
-                update('Scanning the original before rewriting…')
+                known = self.cached_scan(text)
+                update('Using your existing scan…' if known else 'Scanning the original before rewriting…')
                 result = core.iterate(text, scan_local,
                                       lambda scan, n: revise_flagged(scan, n, update, style, TARGETS[target]),
-                                      update, TARGETS[target])
+                                      update, TARGETS[target], initial=known)
+                self.remember_scan(result['text'], result['scan'])
             if autosave and (action == 'rewrite' or any(r['accepted'] for r in result.get('rounds', []))):
                 try:
                     result['saved'] = save_output(result['text'], True)

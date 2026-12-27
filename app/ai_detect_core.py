@@ -107,9 +107,9 @@ def replace_flagged(scan_result, rewriter, targets=('flagged',)):
     return ''.join(pieces), accepted, warnings
 
 
-def iterate(original, scanner, revise, progress=lambda message: None, targets=('flagged',)):
+def iterate(original, scanner, revise, progress=lambda message: None, targets=('flagged',), initial=None):
     text = original
-    before = current = scanner(text)
+    before = current = initial if initial is not None else scanner(text)
     rounds, warnings = [], []
     before_coverage = coverage(before)
     for number in range(1, MAX_ROUNDS + 1):

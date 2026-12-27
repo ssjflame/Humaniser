@@ -43,6 +43,29 @@ class OnlineTests(unittest.TestCase):
         self.assertGreater(result['queries'], 0)
 
 
+class ScanReuseTests(unittest.TestCase):
+    def test_iterate_reuses_a_supplied_scan_instead_of_rescanning(self):
+        import ai_detect_core as core
+        known = {'passages': [], 'percent_unscored': 0, 'percent_flagged': 0, 'counts': {}, 'words': 0}
+        calls = []
+        result = core.iterate('text', lambda t: calls.append(t) or known, lambda *_: ('x', 0, []), initial=known)
+        self.assertEqual(calls, [])
+        self.assertIs(result['scan'], known)
+
+    def test_rescan_job_uses_cached_scan_only_for_identical_text(self):
+        jobs = web.Jobs()
+        jobs.job = {}
+        scan = {'passages': [], 'percent_unscored': 0, 'percent_flagged': 0, 'counts': {}, 'words': 0}
+        with patch.object(web, 'scan_local', return_value=scan) as scanner:
+            jobs.run('scan', 'Same text.', 'natural', 'all', '', False, None)
+            self.assertEqual(scanner.call_count, 1)
+            jobs.job = {}
+            jobs.run('iterate', 'Same text.', 'natural', 'all', '', False, None)
+            self.assertEqual(scanner.call_count, 1)
+            jobs.run('iterate', 'Different text.', 'natural', 'all', '', False, None)
+            self.assertEqual(scanner.call_count, 2)
+
+
 class OutputTests(unittest.TestCase):
     def test_all_styles_ask_for_british_english(self):
         for style in writer.STYLES:
