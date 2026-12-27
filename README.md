@@ -6,6 +6,7 @@ A local-first writing workspace that fits on one screen. Use it to rewrite text 
 Humaniser/
 ├── Start Humaniser.command   ← macOS launcher (each download has only its own)
 ├── README.md
+├── LICENSE                   ← MIT
 ├── outputs/                  ← created only if you tick "Save to outputs/"
 └── app/                      ← code, page, tests; models download here
 ```
@@ -69,3 +70,7 @@ ssh -N -L 8184:127.0.0.1:8184 your-user@your-host
 ```sh
 cd app && python3 -B -m unittest discover -s tests -v
 ```
+
+## Licence
+
+Humaniser's code is released under the [MIT Licence](LICENSE). The downloaded models are not part of this repository and keep their own licences (see the links above).
