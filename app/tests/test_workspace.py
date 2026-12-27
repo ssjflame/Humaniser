@@ -66,6 +66,68 @@ class ScanReuseTests(unittest.TestCase):
             self.assertEqual(scanner.call_count, 2)
 
 
+class CancelTests(unittest.TestCase):
+    def test_cancel_interrupts_an_ollama_request_that_is_still_waiting(self):
+        import http.server, socket as socketlib
+        class Hang(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200); self.send_header('Content-Type', 'application/x-ndjson'); self.end_headers()
+                self.wfile.flush(); time.sleep(20)  # model "loading": no tokens arrive
+        fake = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Hang)
+        Thread(target=fake.serve_forever, daemon=True).start()
+        outcome = {}
+        def call():
+            try:
+                writer.rewrite_chunk('Some text.', 'natural')
+            except BaseException as exc:
+                outcome['error'] = exc
+        writer.CANCEL.clear()
+        with patch.object(writer, 'BASE', f'http://127.0.0.1:{fake.server_port}'):
+            worker = Thread(target=call); worker.start(); time.sleep(.4)
+            started = time.monotonic(); writer.cancel_active(); worker.join(5)
+        writer.CANCEL.clear(); fake.shutdown()
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIsInstance(outcome.get('error'), writer.Cancelled)
+
+    def test_cancelling_a_scan_kills_the_process_and_marks_the_job_stopped(self):
+        import sys
+        slow = lambda text: web.checked_process([sys.executable, '-c', 'import time; time.sleep(30)'], text, None)
+        with patch.object(web, 'scan_local', slow):
+            jobs = web.Jobs()
+            uid = jobs.start('scan', 'Text.', 'natural', 'all', '', False, None)
+            time.sleep(.5)
+            self.assertTrue(jobs.cancel(uid))
+            for _ in range(100):
+                if jobs.lookup(uid)['state'] != 'running':
+                    break
+                time.sleep(.1)
+        self.assertEqual(jobs.lookup(uid)['state'], 'cancelled')
+        self.assertFalse(jobs.cancel('not-a-job'))
+        writer.CANCEL.clear()
+
+    def test_current_job_is_reported_so_a_refreshed_page_can_resume_it(self):
+        import sys
+        slow = lambda text: web.checked_process([sys.executable, '-c', 'import time; time.sleep(30)'], text, None)
+        with patch.object(web, 'scan_local', slow):
+            jobs = web.Jobs()
+            self.assertIsNone(jobs.current())
+            uid = jobs.start('scan', 'My draft.', 'casual', 'all', '', False, None)
+            time.sleep(.3)
+            now = jobs.current()
+            self.assertEqual((now['id'], now['action'], now['style'], now['text']), (uid, 'scan', 'casual', 'My draft.'))
+            self.assertIn('started', now)
+            jobs.cancel(uid)
+            for _ in range(100):
+                if jobs.lookup(uid)['state'] != 'running':
+                    break
+                time.sleep(.1)
+            self.assertIsNone(jobs.current())
+        writer.CANCEL.clear()
+
+
 class OutputTests(unittest.TestCase):
     def test_all_styles_ask_for_british_english(self):
         for style in writer.STYLES:

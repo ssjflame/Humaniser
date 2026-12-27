@@ -1,14 +1,41 @@
 """Low-memory, portable Ollama client with named writing styles."""
+import http.client
 import json
 import re
-import urllib.request
-from urllib.error import HTTPError
+import socket
+import threading
+from urllib.parse import urlsplit
 
 from fidelity import bounded_parts, literal_checks, pack
 
 MODEL = 'hf.co/jialinyyzz/humanizer-GGUF:Q4_K_M'
 BASE = 'http://127.0.0.1:11434'
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+CANCEL = threading.Event()
+_ACTIVE = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+class Cancelled(Exception):
+    """The user pressed Stop."""
+
+
+def check_cancel():
+    if CANCEL.is_set():
+        raise Cancelled()
+
+
+def cancel_active():
+    """Stop now: flag the job and cut any open Ollama socket (Ollama then stops generating)."""
+    CANCEL.set()
+    with _ACTIVE_LOCK:
+        sockets = list(_ACTIVE)
+    for sock in sockets:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 STYLES = {
     'natural': ('Natural', ''),
     'casual': ('Casual', 'Use a relaxed, conversational tone with natural contractions. Avoid forced slang.'),
@@ -65,17 +92,38 @@ def read_stream(events):
 
 
 def rewrite_chunk(text, style, keep_alive=0, target_words=None):
-    request = urllib.request.Request(BASE + '/api/generate',
-                                     json.dumps(payload(text, style, keep_alive, target_words)).encode('utf-8'),
-                                     {'Content-Type': 'application/json'})
+    check_cancel()
+    address = urlsplit(BASE)
+    # No time limit: under memory pressure the first token can take minutes to arrive.
+    # A raw connection (not urllib) so Stop can shut the socket from another thread.
+    connection = http.client.HTTPConnection(address.hostname or '127.0.0.1', address.port)
+    sock = None
     try:
-        # No time limit: under memory pressure the first token can take minutes to arrive.
-        with OPENER.open(request) as response:
-            return read_stream(response)
-    except HTTPError as error:
-        if error.code == 404:
-            raise RuntimeError(f'Rewrite model missing. Run `ollama pull {MODEL}` or setup again.') from error
+        connection.connect()
+        # Hold the socket itself: http.client may hand it to the response object later.
+        sock = connection.sock
+        with _ACTIVE_LOCK:
+            _ACTIVE.add(sock)
+        check_cancel()
+        connection.request('POST', '/api/generate',
+                           json.dumps(payload(text, style, keep_alive, target_words)).encode('utf-8'),
+                           {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        if response.status == 404:
+            raise RuntimeError(f'Rewrite model missing. Run `ollama pull {MODEL}` or setup again.')
+        if response.status >= 400:
+            raise RuntimeError(f'Ollama returned HTTP {response.status}: {response.read(300).decode("utf-8", "replace")}')
+        return read_stream(response)
+    except Cancelled:
         raise
+    except Exception as error:
+        if CANCEL.is_set():
+            raise Cancelled() from error
+        raise
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE.discard(sock)
+        connection.close()
 
 
 def allocate_words(sections, target_words):
@@ -101,6 +149,7 @@ def rewrite(text, style, progress, target_words=None):
                           for part in bounded_parts(paragraph)), '\n\n'))
     rewrites, warnings = [], []
     for i, (section, budget) in enumerate(zip(sections, allocate_words(sections, target_words), strict=True), 1):
+        check_cancel()
         progress(f'Rewriting section {i}/{len(sections)} · {STYLES[style][0]}')
         candidate = rewrite_chunk(section, style, 0 if i == len(sections) else '2m', budget)
         rewrites.append(candidate)

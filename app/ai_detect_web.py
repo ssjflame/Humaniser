@@ -100,8 +100,10 @@ def checked_process(command, text, timeout, env=None):
 
 
 def scan_local(text):
+    writer.check_cancel()
     # No time limit: long drafts on a busy machine can legitimately take many minutes.
     stdout, _ = checked_process([sys.executable, '-B', str(ROOT / 'ai_detect_core.py')], text, None)
+    writer.check_cancel()
     return json.loads(stdout)
 
 
@@ -159,6 +161,7 @@ class Jobs:
         self.lock = threading.Lock()
         self.job = None
         self.last_scan = None  # (sha256 of exact text, scan result)
+        self.meta = {}
 
     def remember_scan(self, text, scan):
         self.last_scan = (hashlib.sha256(text.encode('utf-8')).hexdigest(), scan)
@@ -173,13 +176,35 @@ class Jobs:
             if self.job and self.job['state'] == 'running':
                 return None
             uid = secrets.token_urlsafe(18)
+            writer.CANCEL.clear()
             self.job = {'id': uid, 'state': 'running', 'message': 'Starting local models…'}
+            self.meta = {'action': action, 'style': style, 'text': text, 'started': time.time() * 1000}
         threading.Thread(target=self.run, args=(action, text, style, target, reference, autosave, target_words), daemon=True).start()
         return uid
+
+    def cancel(self, uid):
+        """Stop the running job: cut Ollama, kill the scan process. The worker then marks it cancelled."""
+        with self.lock:
+            if not self.job or self.job['id'] != uid or self.job['state'] != 'running':
+                return False
+            self.job['message'] = 'Stopping…'
+        writer.cancel_active()
+        with CHILD_LOCK:
+            children = list(CHILDREN)
+        for child in children:
+            threading.Thread(target=terminate_child, args=(child,), daemon=True).start()
+        return True
 
     def lookup(self, uid):
         with self.lock:
             return self.job.copy() if self.job and uid == self.job['id'] else None
+
+    def current(self):
+        """The running job with what started it, so a refreshed page can resume polling."""
+        with self.lock:
+            if self.job and self.job['state'] == 'running':
+                return {**self.job, **self.meta}
+            return None
 
     def update(self, **details):
         with self.lock:
@@ -216,9 +241,16 @@ class Jobs:
                     result['saved'] = save_output(result['text'], True)
                 except OSError as exc:
                     result.setdefault('warnings', []).append(f'Could not save to outputs/: {exc}')
+            if writer.CANCEL.is_set():
+                raise writer.Cancelled()
             self.update(state='done', message='Complete', result=result)
+        except writer.Cancelled:
+            self.update(state='cancelled', message='Stopped.')
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            self.update(state='error', message=str(error)[:900])
+            if writer.CANCEL.is_set():
+                self.update(state='cancelled', message='Stopped.')
+            else:
+                self.update(state='error', message=str(error)[:900])
         except Exception:
             self.update(state='error', message='An unexpected local worker error occurred.')
             raise
@@ -268,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {'writer': writer.MODEL, 'styles': {key: data[0] for key, data in writer.STYLES.items()},
                              'search_provider': similarity.provider_name(),
                              'detectors_ready': all((folder / 'model.safetensors').is_file() for _, folder in MODELS.values())})
+        elif self.path == '/api/jobs/current':
+            self.reply(200, {'job': self.server.jobs.current()})
         elif self.path.startswith('/api/jobs/'):
             job = self.server.jobs.lookup(self.path.removeprefix('/api/jobs/'))
             self.reply(200 if job else 404, job or {'error': 'The Humaniser server restarted, so that job was lost. Your draft is safe; run it again.', 'lost': True})
@@ -279,6 +313,11 @@ class Handler(BaseHTTPRequestHandler):
         if (not self.host_ok() or self.headers.get('X-Humaniser') != 'local' or
                 origin not in (None, f'http://127.0.0.1:{self.server.server_port}')):
             self.reply(403, {'error': 'This endpoint only accepts local app requests.'})
+            return
+        cancel_path = self.path.removeprefix('/api/jobs/').removesuffix('/cancel')
+        if self.path.startswith('/api/jobs/') and self.path.endswith('/cancel'):
+            stopped = self.server.jobs.cancel(cancel_path)
+            self.reply(202 if stopped else 404, {'stopping': True} if stopped else {'error': 'Nothing is running to stop.'})
             return
         if self.path != '/api/jobs':
             self.reply(404, {'error': 'Not found.'})
